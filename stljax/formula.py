@@ -221,6 +221,54 @@ class GreaterThan(STL_Formula):
         # if self.value is a single number (e.g., int, or float)
         return lhs_str + " > " + str(self.val)
 
+class GreaterThanDyn(STL_Formula):
+    """
+    Dynamic-threshold variant of GreaterThan:
+      lhs > theta, where theta is taken from kwargs[param_key].
+    lhs: string, Expression, or Predicate (same as GreaterThan).
+    """
+    def __init__(self, lhs='x', param_key='theta'):
+        super().__init__()
+        assert isinstance(lhs, str) or isinstance(lhs, Expression) or isinstance(lhs, Predicate)
+        self.lhs = lhs
+        self.param_key = param_key
+
+    def robustness_trace(self, trace, params=None, predicate_scale=1.0, **kwargs):
+        c_val = params[self.param_key]  # dynamic RHS
+        if isinstance(self.lhs, Predicate):
+            return -(c_val - self.lhs(trace)) * predicate_scale   # x - c
+        else:
+            return -(c_val - trace) * predicate_scale
+
+    def _next_function(self): return [self.lhs]
+    def __str__(self): 
+        lhs_str = self.lhs if isinstance(self.lhs, str) else self.lhs.name
+        return f"{lhs_str} > {self.param_key}"
+
+
+class LessThanDyn(STL_Formula):
+    """
+    Dynamic-threshold variant of LessThan:
+      lhs < theta, where theta is taken from kwargs[param_key].
+    """
+    def __init__(self, lhs='x', param_key='theta'):
+        super().__init__()
+        assert isinstance(lhs, str) or isinstance(lhs, Expression) or isinstance(lhs, Predicate)
+        self.lhs = lhs
+        self.param_key = param_key
+
+    def robustness_trace(self, trace, params=None, predicate_scale=1.0, **kwargs):
+        c_val = params[self.param_key]
+        if isinstance(self.lhs, Predicate):
+            return (c_val - self.lhs(trace)) * predicate_scale    # c - x
+        else:
+            return (c_val - trace) * predicate_scale
+
+    def _next_function(self): return [self.lhs]
+    def __str__(self):
+        lhs_str = self.lhs if isinstance(self.lhs, str) else self.lhs.name
+        return f"{lhs_str} < {self.param_key}"
+
 
 class Equal(STL_Formula):
     """
@@ -275,6 +323,24 @@ class Equal(STL_Formula):
             return lhs_str + " == " + str(jax.Array)
         # if self.value is a single number (e.g., int, or float)
         return lhs_str + " == " + str(self.val)
+
+class EqualDyn(STL_Formula):
+    """
+    Dynamic-threshold variant of Equal:
+      lhs == theta, where theta is taken from kwargs[param_key].
+    """
+    def __init__(self, lhs='x', param_key='theta'):
+        super().__init__()
+        assert isinstance(lhs, str) or isinstance(lhs, Expression) or isinstance(lhs, Predicate)
+        self.lhs = lhs
+        self.param_key = param_key
+
+    def robustness_trace(self, trace, params=None, predicate_scale=1.0, **kwargs):
+        c_val = params[self.param_key]  # dynamic RHS
+        if isinstance(self.lhs, Predicate):
+            return -jnp.abs(c_val - self.lhs(trace)) * predicate_scale
+        else:
+            return -jnp.abs(c_val - trace) * predicate_scale
 
 
 class Negation(STL_Formula):
@@ -968,6 +1034,206 @@ class Always(STL_Formula):
 
     def __str__(self):
         return "◻ " + str(self._interval) + "( " + str(self.subformula) + " )"
+
+
+# Dynamic-interval variants of Eventually / Always
+# ------------------------------------------------
+# Usage:
+#   Phi = EventuallyDyn(phi_sub)     # or AlwaysDyn(phi_sub)
+#   rho_trace = Phi.robustness_trace(signal, bounds=(ia, ib), padding="last", **reducer_kwargs)
+#   # if using normalized bounds in [0,1], pass normalized=True
+
+# assumes maxish/minish are already imported in this module, same as your originals
+
+class EventuallyDyn(STL_Formula):
+    def __init__(self, subformula, normalized: bool=False, param_key: str="bounds"):
+        super().__init__()
+        self.subformula = subformula
+        self.normalized = bool(normalized)
+        self.param_key  = param_key
+
+    def robustness_trace(self, signal, params=None, *, padding=None, large_number=1e9, **kwargs):
+        time_dim = 0
+        bnds = jnp.asarray(params[self.param_key], dtype=jnp.float32)
+
+        # child trace: (T,)
+        signal = self.subformula(signal, params=params, padding=padding, large_number=large_number, **kwargs)
+        T = signal.shape[time_dim]
+
+        # indices a,b
+        if self.normalized:
+            a_idx = jnp.floor(jnp.clip(bnds[0], 0.0, 1.0) * (T - 1.0))
+            b_idx = jnp.floor(jnp.clip(bnds[1], 0.0, 1.0) * (T - 1.0))
+        else:
+            a_idx, b_idx = bnds[0], bnds[1]
+        a_idx, b_idx = jnp.minimum(a_idx, b_idx), jnp.maximum(a_idx, b_idx)
+        # Indices we actually use
+        # Make sure there's at least one index in [a,b] *and* that b >= a+1*
+        # Also clip 'a' to at most T-2 so 'a+1' is feasible.
+        a = jnp.clip(a_idx, 0.0, T - 2.0).astype(jnp.int32)
+        b = jnp.clip(b_idx, a + 1, T - 1).astype(jnp.int32)
+        # out = _eventually_dyn_core(signal, a, b, padding=padding, large_number=large_number)
+        # return out
+        # padding policy (default: same as mask_value so it doesn't help unless chosen)
+        if padding == "last":   pad_value = signal[-1]
+        elif padding == "mean": pad_value = signal.mean(time_dim)
+        else:                   pad_value = -large_number  # Eventually: neutral is -inf
+
+        # sliding-window mask on a fixed T×T grid
+        I = jnp.arange(T)[:, None]                         # row time t
+        J = jnp.arange(T)[None, :]                         # candidate j
+        S = jnp.broadcast_to(signal[None, :], (T, T))      # values
+
+        j_lo = I + a                                       # (T,1)
+        j_hi = I + b                                       # (T,1)
+        in_range = (J >= j_lo) & (J <= jnp.minimum(j_hi, T - 1))
+
+        masked = jnp.where(in_range, S, -large_number)     # out-of-window -> -inf
+        row_max = maxish(masked, axis=1, keepdims=False, **kwargs)  # (T,)
+
+        # if window overruns T-1, allow pad_value to participate in the max
+        pad_cand = jnp.where(j_hi >= T, pad_value, -large_number).squeeze(-1)  # (T,)
+        return jnp.maximum(row_max, pad_cand)
+
+    def _next_function(self):
+        return [self.subformula]
+
+    def __str__(self):
+        tag = "(norm)" if self.normalized else "(idx)"
+        return f"♢_dyn{tag}( {str(self.subformula)} )"
+
+class AlwaysDyn(STL_Formula):
+    def __init__(self, subformula, normalized: bool=False, param_key: str="bounds"):
+        super().__init__()
+        self.subformula = subformula
+        self.normalized = bool(normalized)
+        self.param_key  = param_key
+
+    def robustness_trace(self, signal, params=None, *, padding=None, large_number=1e9, **kwargs):
+        time_dim = 0
+        bnds = jnp.asarray(kwargs[self.param_key], dtype=jnp.float32)
+
+        signal = self.subformula(signal, params=params, padding=padding, large_number=large_number, **kwargs)
+        T = signal.shape[time_dim]
+
+        if self.normalized:
+            a_idx = jnp.floor(jnp.clip(bnds[0], 0.0, 1.0) * (T - 1.0))
+            b_idx = jnp.floor(jnp.clip(bnds[1], 0.0, 1.0) * (T - 1.0))
+        else:
+            a_idx, b_idx = bnds[0], bnds[1]
+        a_idx, b_idx = jnp.minimum(a_idx, b_idx), jnp.maximum(a_idx, b_idx)
+        # Indices we actually use
+        # Make sure there's at least one index in [a,b] *and* that b >= a+1*
+        # Also clip 'a' to at most T-2 so 'a+1' is feasible.
+        a = jnp.clip(a_idx, 0.0, T - 2.0).astype(jnp.int32)
+        b = jnp.clip(b_idx, a + 1, T - 1).astype(jnp.int32)
+        # out = _always_dyn_core(signal, a, b, padding=padding, large_number=large_number)
+        # return out
+
+
+        if padding == "last":   pad_value = signal[-1]
+        elif padding == "mean": pad_value = signal.mean(time_dim)
+        else:                   pad_value = +large_number  # Always: neutral is +inf
+
+        I = jnp.arange(T)[:, None]
+        J = jnp.arange(T)[None, :]
+        S = jnp.broadcast_to(signal[None, :], (T, T))
+
+        j_lo = I + a
+        j_hi = I + b
+        in_range = (J >= j_lo) & (J <= jnp.minimum(j_hi, T - 1))
+
+        masked = jnp.where(in_range, S, +large_number)     # out-of-window -> +inf
+        row_min = minish(masked, axis=1, keepdims=False, **kwargs)
+
+        pad_cand = jnp.where(j_hi >= T, pad_value, +large_number).squeeze(-1)  # (T,)
+        return jnp.minimum(row_min, pad_cand)
+
+    # def robustness_trace(self, signal, params=None, *, padding=None, large_number=1e9, **kwargs):
+    #     # signal: (...,T) or (...,T,1) → squeeze last singleton feature if present
+    #     if signal.ndim >= 2 and signal.shape[-1] == 1:
+    #         signal = signal[..., 0]                                # (...,T)
+    #     T = signal.shape[-1]
+    #     lead_shape = signal.shape[:-1]                             # could be (), (B,), (P,B), etc.
+
+    #     # Read bounds a,b from params (preferred) or kwargs; support scalar or leading-shape leaves
+    #     if params is not None and self.param_key in params:
+    #         bnds = jnp.asarray(params[self.param_key], dtype=jnp.float32)  # (...,2) or (2,)
+    #     elif self.param_key in kwargs:
+    #         bnds = jnp.asarray(kwargs[self.param_key], dtype=jnp.float32)
+    #     else:
+    #         raise TypeError(f"{self.__class__.__name__} expects '{self.param_key}' in params or kwargs")
+
+    #     # Make bnds broadcastable to lead_shape+(2,)
+    #     if bnds.ndim == 1:
+    #         # (2,) → broadcast to lead
+    #         bnds = jnp.broadcast_to(bnds, lead_shape + (2,))
+    #     else:
+    #         # ensure leading dims match lead_shape
+    #         bnds = jnp.broadcast_to(bnds, lead_shape + (2,))
+
+    #     a_raw = bnds[..., 0]
+    #     b_raw = bnds[..., 1]
+
+    #     # Subformula first; pass through params
+    #     signal = self.subformula(signal, params=params, padding=padding, large_number=large_number, **kwargs)  # (...,T)
+
+    #     # Normalize/clip bounds to indices
+    #     if self.normalized:
+    #         a_idx = jnp.floor(jnp.clip(a_raw, 0.0, 1.0) * (T - 1.0))
+    #         b_idx = jnp.floor(jnp.clip(b_raw, 0.0, 1.0) * (T - 1.0))
+    #     else:
+    #         a_idx, b_idx = a_raw, b_raw
+
+    #     a_idx = jnp.minimum(a_idx, b_idx)
+    #     b_idx = jnp.maximum(a_idx, b_idx)
+    #     a = jnp.clip(a_idx, 0.0, T - 2.0).astype(jnp.int32)                   # shape: lead
+    #     b = jnp.clip(b_idx, a + 1, T - 1).astype(jnp.int32)                   # shape: lead
+
+    #     # Padding value per leading element
+    #     if padding == "last":
+    #         pad_value = signal[..., -1]                                       # shape: lead
+    #     elif padding == "mean":
+    #         pad_value = signal.mean(axis=-1)                                  # shape: lead
+    #     else:
+    #         pad_value = jnp.asarray(+large_number, dtype=signal.dtype)        # scalar (will broadcast)
+
+    #     # Build (… ,T,T) structures with proper broadcasting
+    #     # I: (… ,T,1), J: (… ,1,T)
+    #     ones_lead = (1,) * len(lead_shape)
+    #     I = jnp.reshape(jnp.arange(T, dtype=jnp.int32)[:, None],  ones_lead + (T, 1))
+    #     J = jnp.reshape(jnp.arange(T, dtype=jnp.int32)[None, :], ones_lead + (1, T))
+
+    #     # S: (… ,T,T): broadcast signal (...,T) to (...,1,T) then to (...,T,T)
+    #     S = jnp.broadcast_to(signal[..., None, :], lead_shape + (T, T))
+
+    #     # a,b to (...,1,1) for broadcasting with I,J
+    #     a_ = a[..., None, None]
+    #     b_ = b[..., None, None]
+
+    #     j_lo = I + a_
+    #     j_hi = I + b_
+    #     in_range = (J >= j_lo) & (J <= jnp.minimum(j_hi, T - 1))
+
+    #     # Masked min over axis= -2 (rows): out-of-window → +inf
+    #     masked = jnp.where(in_range, S, +large_number)
+    #     row_min = masked.min(axis=-2)                                         # (...,T)
+
+    #     # Pad candidate for rows whose j_hi spills past T-1
+    #     # j_hi has shape (...,T,1) → compare against T-1 and broadcast pad_value (...,) → (...,T)
+    #     spill = (j_hi >= T)                                                   # (...,T,1) boolean
+    #     spill_any = jnp.squeeze(spill, axis=-1)                               # (...,T)
+    #     pad_cand = jnp.where(spill_any, jnp.broadcast_to(pad_value[..., None], row_min.shape), +large_number)
+
+    #     return jnp.minimum(row_min, pad_cand)                                  # (...,T)
+
+
+    def _next_function(self):
+        return [self.subformula]
+
+    def __str__(self):
+        tag = "(norm)" if self.normalized else "(idx)"
+        return f"◻_dyn{tag}( {str(self.subformula)} )"
 
 
 class Until(STL_Formula):
